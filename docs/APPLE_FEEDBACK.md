@@ -2,6 +2,7 @@
 
 ## Suggested Feedback Fields
 
+- **Standalone Reproducer & Workaround Repo:** https://github.com/Anemll/ane-bonded-guard
 - **Title:** `AppleH16ANEInterface: bonded-only HWX (MPSGRAPH_ANE_BONDED_COMPILE_MODE=2) livelocks in schedule: not able to select correct variant for request (100 s timeout) and leaks pending request in kernel retry loop`
 - **Area / Component:** Core AI / Apple Neural Engine (`AppleH16ANEInterface`, `H1xANELoadBalancer`, `MPSGraph`)
 - **Type:** Incorrect / Unexpected Behavior (Kernel driver livelock & resource leak)
@@ -62,7 +63,7 @@ On M6, large multi-entry Core AI models compiled with default `mode=0` embed bot
 
 ### Bisect Proof of Fresh-Boot Driver State Transition (Stock Full Security `26C5056a`)
 
-Running an instrumented benchmark ([ane_launch_bench_watch.m](file:///Users/anemll/.gemini/antigravity-cli/brain/8532dfe7-63cb-4f77-86fa-a686ccb8f7e1/scratch/ane_launch_bench_watch.m)) against a hung `mode=2` `userInitiated` process (`pid 914`) at `up 1 min` (`load 19.49`):
+Running an instrumented mode-0 benchmark (see [src/ane_bonded_warmup.m](https://github.com/Anemll/ane-bonded-guard/blob/main/src/ane_bonded_warmup.m)) against a hung `mode=2` `userInitiated` process (`pid 914`) at `up 1 min` (`load 19.49`):
 
 ```text
 -- path and QoS (unmapped IOSurfaces), 25 calls/row on dual-variant tp2_mlp_8b.mlmodelc
@@ -89,7 +90,7 @@ Tested and verified on Apple M6 (`26C5047e`): builds a 768 MB random-weight 6-co
 
 ### Step 1: Generate `bond_repro.aimodel` (PyTorch + `coreai-torch`)
 
-Saved locally at [build_repro_model.py](file:///Users/anemll/.gemini/antigravity-cli/brain/8532dfe7-63cb-4f77-86fa-a686ccb8f7e1/scratch/build_repro_model.py):
+Standalone script in [tools/build_mode2_probe.py](https://github.com/Anemll/ane-bonded-guard/blob/main/tools/build_mode2_probe.py):
 
 ```python
 import shutil
@@ -128,7 +129,7 @@ prog.save_asset(out)
 
 ### Step 2: Compile and run Swift CoreAI test (`repro_bonded2.swift`)
 
-Saved locally at [repro_bonded2.swift](file:///Users/anemll/.gemini/antigravity-cli/brain/8532dfe7-63cb-4f77-86fa-a686ccb8f7e1/scratch/repro_bonded2.swift):
+Standalone Swift probe in [src/ane_mode2_probe.swift](https://github.com/Anemll/ane-bonded-guard/blob/main/src/ane_mode2_probe.swift):
 
 ```swift
 import CoreAI
