@@ -1,0 +1,106 @@
+# M6 Dual-ANE Startup Guard (`MPSGRAPH_ANE_BONDED_COMPILE_MODE=2`)
+
+A standalone reproducer, diagnostic, and once-per-boot startup guard for the **Apple M6 (`h18g`, dual-ANE)** kernel scheduler livelock affecting bonded-only (`MPSGRAPH_ANE_BONDED_COMPILE_MODE=2`) Core AI / MPSGraph models on **macOS 27.3** (`26C5047e` and stock Full Security `26C5056a`).
+
+![Dual-ANE startup guard flowchart](docs/dual_ane_startup_guard.png)
+
+## 1. The Issue
+
+On Apple M6 (`h18g`, 2 ANE engines / 32 ANE cores, `ANEDevicePropertyBondedModeSupported = 1`), compiling large multi-entry Core AI models with `MPSGRAPH_ANE_BONDED_COMPILE_MODE=2` emits **only** the dual-ANE bonded HWX variant (`--fdisable-bonded-networks=false --enable-nonbonded-networks=false`). This cuts wired HWX memory nearly in half compared to `mode=0` (for example, `~17 GB` vs `~28.5 GB` across a 27B LLM).
+
+However, in `AppleH16ANEInterface` (`H1xANELoadBalancer::determineProcedureVariant` / `schedule`), whenever the load balancer decides to schedule a single-ANE variant for a request against a **bonded-only** HWX, it hits two bugs:
+
+1. **100 s livelock instead of using the bonded variant or failing fast:**
+   ```text
+   [ERROR] : determineProcedureVariant: Failed to query execution time for single ane variant from local database, falling back to stats embedded in the mach-o
+   [ERROR] : schedule: not able to select correct variant for request
+   : ANE_CheckForPendingRequests: queuePendingRequests sent 0 requests but ready requests exist - scheduling fast retry in 5 ms
+   ```
+   After 100 s, the call fails with `ANEProgramProcessRequestDirect() Failed with status=0xf : statusType=0x9: Request cancelled`.
+2. **Kernel pending-request leak until reboot:** Even after the client times out and exits, the stuck request often remains in the driver's ready queue spinning every 5 ms until reboot.
+
+### When it triggers
+- **Fresh boot (even idle at `TaskPriority.userInitiated`, QoS 25):** Reproduced 5/5 times across clean reboots on both `26C5047e` and 100% stock Full Security `26C5056a` (`SIP enabled`, no AuxKC, no `rdma_ctl`).
+- **Any time at `TaskPriority.background` (QoS 9):** 100% deterministic livelock even on an already warmed-up Mac.
+- **Higher-QoS single-ANE contention:** While a QoS 33 workload occupies one ANE engine, a QoS 25 bonded-only request triggers the same `schedule: not able to select correct variant for request` retries.
+
+See [docs/APPLE_FEEDBACK.md](docs/APPLE_FEEDBACK.md) for the complete Apple Feedback Assistant bug report and captured kernel logs.
+
+## 2. How the Fix Works
+
+Running a small **dual-variant (`mode=0`)** warmup model (containing both single-ANE and bonded dual-ANE variants) through a 4-stage evaluation sequence ending in **`doEvaluateDirectWithModel` + `mapIOSurfaces(cacheInference: YES)` at `userInteractive` (QoS 33)** transitions `H1xANELoadBalancer` into bonded dispatch. In bisect testing on stock Full Security `26C5056a`, this immediately unblocked an actively hung `mode=2` `userInitiated` process mid-hang and kept `mode=2` working for the remainder of the boot.
+
+The startup guard (`ane_bonded_guard.py`) makes this safe and fast in production:
+
+1. **Check `/tmp` marker for this boot:** `/tmp/anemll_ane_bonded_unlocked_<kern.boottime>` (keyed by `sysctl -n kern.boottime`, `chmod 644`). If valid, skip warmup in `<5 ms`.
+2. **Warm up with a `mode=0` model (`bin/ane_bonded_warmup`):** Auto-generates and caches a zero-dependency FP16 MLP (`4096 -> 7168 -> 4096`) in `~/Library/Caches/ane-bonded-guard/warmup_mlp.mlmodelc` and runs 4 stages ending in `direct + map` at QoS 33.
+3. **Verify with a separate `mode=2` probe (`bin/ane_mode2_probe`):** Runs a standalone zero-weight Core AI probe (`bond_probe.aimodel`, 6 conv layers, `~9 ms`) in a separate process under `MPSGRAPH_ANE_BONDED_COMPILE_MODE=2` with a hard watchdog timeout (default `20 s`).
+4. **Confirm dual-cluster execution in kernel logs:** Queries `AppleH16ANEInterface` via `/usr/bin/log show` (no `sudo` required) for:
+   - `buildFirmwareRequest: Using Bonded NID:<n>`
+   - `processDeviceEvent: Request completed by ANE:<0|1>. Requires other ANE to complete for this Bonded request 3 <1|2>`
+5. **Mark this boot only on verified success:** Writes `/tmp/anemll_ane_bonded_unlocked_<kern.boottime>` only after the separate `mode=2` probe succeeds. If warmup or verification fails, it exits non-zero and leaves the boot unmarked.
+
+## 3. Quickstart
+
+### Prerequisites
+- Apple M6 (H18) or newer Mac on macOS 27+ with Xcode Command Line Tools (`xcrun clang`, `xcrun swiftc`).
+- Python 3.11+ with `coremltools`, `numpy`, `torch`, and `coreai-torch` (only needed on the first run to generate the cached synthetic warmup and probe models; no model weights are downloaded or stored in git).
+
+### Build the two small native binaries
+
+```zsh
+make
+```
+
+This builds:
+- `bin/ane_bonded_warmup` (`src/ane_bonded_warmup.m`, Objective-C, dynamically resolves `AppleNeuralEngine.framework` via `dlopen`)
+- `bin/ane_mode2_probe` (`src/ane_mode2_probe.swift`, pure public `CoreAI` framework with watchdog timeout)
+
+### Run the once-per-boot startup guard
+
+```zsh
+# Normal startup check (runs warmup + mode-2 probe once per boot, skips in <5 ms thereafter)
+python ane_bonded_guard.py
+
+# Force a fresh warmup + mode-2 probe and require dual-cluster kernel log confirmation
+python ane_bonded_guard.py --force --require-dual-log
+```
+
+### Reproduce the bug (without touching production models)
+
+```zsh
+# Deterministic livelock repro on any M6 (runs mode-2 probe at TaskPriority.background / QoS 9)
+python ane_bonded_guard.py --repro-bg --timeout 15
+
+# Fresh-boot userInitiated repro: reboot M6, wait 1-3 min, and run --check-only (skips warmup)
+python ane_bonded_guard.py --check-only --timeout 20
+```
+
+## 4. Environment Controls & Integration (`anemll-forge`)
+
+- `ANE_BONDED_WARMUP=0` - skip the guard (opt-out)
+- `ANE_BONDED_WARMUP=force` - ignore an existing `/tmp` marker and re-run warmup + mode-2 verification
+- On M5-family (`H17`, mode 1) or earlier Macs, `ane_bonded_guard.py` automatically detects the SoC generation and exits `0` without running.
+
+Call `python ane_bonded_guard.py` at server startup (before loading bonded-only `mode=2` chunks) on `H18+` Macs.
+
+## 5. Repository Layout
+
+```text
+ane-bonded-mode2-guard/
+├── ane_bonded_guard.py          # Once-per-boot guard CLI (mode-0 warmup -> mode-2 probe -> /tmp marker)
+├── Makefile                     # Builds bin/ane_bonded_warmup and bin/ane_mode2_probe
+├── src/
+│   ├── ane_bonded_warmup.m      # Mode-0 dual-variant 4-stage warmup (ending in direct + map, QoS 33)
+│   └── ane_mode2_probe.swift    # Pure CoreAI mode-2 bonded-only probe with watchdog timeout
+├── tools/
+│   ├── build_warmup_mlmodel.py  # Generates cached synthetic dual-variant warmup_mlp.mlmodelc
+│   └── build_mode2_probe.py     # Generates cached synthetic zero-weight bond_probe.aimodel
+└── docs/
+    ├── dual_ane_startup_guard.png
+    └── APPLE_FEEDBACK.md        # Complete Apple Feedback Assistant report & captured kernel logs
+```
+
+## License
+
+Apache-2.0

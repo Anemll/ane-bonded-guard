@@ -1,0 +1,8 @@
+bin/ane_bonded_warmup
+bin/ane_mode2_probe
+*.mlmodelc/
+*.mlpackage/
+*.aimodel/
+__pycache__/
+*.pyc
+.DS_Store
