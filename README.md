@@ -1,6 +1,8 @@
 # M6 Dual-ANE Startup Guard (`MPSGRAPH_ANE_BONDED_COMPILE_MODE=2`)
 
-A standalone reproducer, diagnostic, and once-per-boot startup guard for the **Apple M6 (`h18g`, dual-ANE)** kernel scheduler livelock affecting bonded-only (`MPSGRAPH_ANE_BONDED_COMPILE_MODE=2`) Core AI / MPSGraph models on **macOS 27.3** (`26C5047e` and stock Full Security `26C5056a`).
+Apple M6 has a **dual-ANE** engine. Right after reboot, dual-ANE bonded dispatch is temporarily blocked by the scheduler. If a bonded-only model (`MPSGRAPH_ANE_BONDED_COMPILE_MODE=2`) is scheduled during that window, it hangs (100 s timeout and a leaked kernel retry loop that persists until the next reboot).
+
+This once-per-boot workaround warms up the scheduler with a small `MODE=0` (dual-variant) model, verifies a separate `MODE=2` probe succeeds on both ANEs, and writes a `/tmp` marker for the current boot so later starts skip the warmup.
 
 ![Dual-ANE startup guard flowchart](docs/dual_ane_startup_guard.png)
 
