@@ -87,7 +87,7 @@ Call `python ane_bonded_guard.py` at server startup (before loading bonded-only 
 ## 5. Repository Layout
 
 ```text
-ane-bonded-mode2-guard/
+ane-bonded-guard/
 ├── ane_bonded_guard.py          # Once-per-boot guard CLI (mode-0 warmup -> mode-2 probe -> /tmp marker)
 ├── Makefile                     # Builds bin/ane_bonded_warmup and bin/ane_mode2_probe
 ├── src/
