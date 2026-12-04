@@ -14,6 +14,11 @@ Run one test now:      boot_test.py run --type guard --cmd /path/to/workload.sh
 Plan reboots:          boot_test.py install --plan guard,control,guard,control,guard,guard --cmd /path/to/workload.sh
                        (a LaunchAgent runs the next planned test at each login, ProcessType Interactive so macOS does
                        not lower its priority; it removes itself when the plan is done). Then reboot once per test.
+Unattended (no login, reboots itself; FileVault must be off):
+                       boot_test.py install --daemon --plan ... --cmd ... [--require /Volumes/X]
+                       sudo zsh tools/boot_series_install.sh, then reboot once: a LaunchDaemon runs each test as you
+                       at boot and reboots into the next one if it passed and nobody is logged in (console or ssh);
+                       any other verdict halts the series (STOP file). It removes itself when the plan is done.
 Results:               boot_test.py report    (~/Library/Logs/ane-bonded-guard/boot_tests.jsonl)
 Remove:                boot_test.py uninstall
 
@@ -42,6 +47,8 @@ STATE_DIR = HOME / "Library/Application Support/ane-bonded-guard"
 PLAN = STATE_DIR / "boot_plan.json"
 LABEL = "com.anemll.ane-bonded-guard.boottest"
 AGENT = HOME / f"Library/LaunchAgents/{LABEL}.plist"
+STATUS = STATE_DIR / "status.json"   # this boot's outcome, read by the boot-time runner (tools/boot_series_daemon.sh)
+STOP = STATE_DIR / "STOP"            # halts an unattended series: no test, no reboot
 
 
 def now_s() -> str:
@@ -143,27 +150,52 @@ def cmd_run(a) -> int:
     return 0 if rec["pass"] else 1
 
 
+def status(bid: str, verdict: str, remaining: int) -> None:
+    """This boot's outcome for the boot-time runner: it reboots only on PASS / INCONCLUSIVE for the current boot."""
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    STATUS.write_text(json.dumps({"boot_id": bid, "verdict": verdict, "remaining": remaining, "ts": now_s()}))
+
+
 def cmd_next(a) -> int:
-    """LaunchAgent entry: run the next planned test once per boot, remove the agent when the plan is done."""
+    """Boot entry (LaunchAgent at login, or the LaunchDaemon runner at boot): the next planned test, once per boot."""
     LOG_DIR.mkdir(parents=True, exist_ok=True)
+    bid = G.boot_id()
+    if STOP.exists():
+        status(bid, "STOPPED", -1)
+        print(f"[boot-test] {STOP} present: no test")
+        return 0
     if not PLAN.exists():
         AGENT.unlink(missing_ok=True)
+        status(bid, "DONE", 0)
         return 0
     plan = json.loads(PLAN.read_text())
-    bid = G.boot_id()
     if plan.get("last_boot") == bid:  # one test per boot (the agent can start again at a re-login)
+        status(bid, "SKIPPED (already tested this boot)", len(plan["remaining"]))
         return 0
     if not plan["remaining"]:
         PLAN.unlink()
         AGENT.unlink(missing_ok=True)
-        print("[boot-test] plan done; LaunchAgent removed")
+        status(bid, "DONE", 0)
+        print("[boot-test] plan done")
         return 0
+    missing = []
+    for req in plan.get("require", []):
+        try:
+            os.listdir(req) if Path(req).is_dir() else open(req, "rb").close()
+        except OSError as e:  # absent, or refused by macOS privacy controls (external volumes, ~/Documents)
+            missing.append(f"{req}: {e.strerror}")
+    if missing:  # an environment problem, not a test result: keep the test for later and halt
+        status(bid, f"ERROR ({'; '.join(missing)})", len(plan["remaining"]))
+        print(f"[boot-test] ERROR: required paths not readable at boot: {missing}", file=sys.stderr)
+        return 1
     kind = plan["remaining"].pop(0)
     plan["last_boot"] = bid
     PLAN.write_text(json.dumps(plan, indent=1))  # before the test: a hang must not repeat the same test
+    status(bid, "RUNNING", len(plan["remaining"]))
     rec = run_test(kind, plan["cmd"], plan["at"], plan["probe_timeout"])
     rec["plan_left"] = len(plan["remaining"])
     save(rec)
+    status(bid, rec["verdict"], len(plan["remaining"]))
     if not plan["remaining"]:
         PLAN.unlink(missing_ok=True)
         AGENT.unlink(missing_ok=True)
@@ -178,7 +210,16 @@ def cmd_install(a) -> int:
     STATE_DIR.mkdir(parents=True, exist_ok=True)
     LOG_DIR.mkdir(parents=True, exist_ok=True)
     PLAN.write_text(json.dumps({"remaining": kinds, "cmd": a.cmd, "at": a.at, "probe_timeout": a.probe_timeout,
-                                "last_boot": G.boot_id(), "installed": now_s()}, indent=1))
+                                "require": a.require, "last_boot": G.boot_id(), "installed": now_s(),
+                                "daemon": a.daemon}, indent=1))
+    STOP.unlink(missing_ok=True)
+    STATUS.unlink(missing_ok=True)
+    if a.daemon:
+        AGENT.unlink(missing_ok=True)
+        print(f"[boot-test] planned {len(kinds)} boots ({', '.join(kinds)}), {a.at:.0f} s after boot; workload: {a.cmd}")
+        print(f"[boot-test] now install the boot-time runner: sudo zsh {ROOT / 'tools/boot_series_install.sh'}\n"
+              f"[boot-test] then reboot once (sudo shutdown -r now); stop any time: touch '{STOP}'")
+        return 0
     AGENT.parent.mkdir(parents=True, exist_ok=True)
     with open(AGENT, "wb") as f:
         plistlib.dump({"Label": LABEL, "ProgramArguments": [sys.executable, str(Path(__file__).resolve()), "next"],
@@ -192,9 +233,11 @@ def cmd_install(a) -> int:
 
 
 def cmd_uninstall(a) -> int:
-    for p in (AGENT, PLAN):
+    for p in (AGENT, PLAN, STATUS):
         p.unlink(missing_ok=True)
     print("[boot-test] LaunchAgent and plan removed (results kept)")
+    if Path("/Library/LaunchDaemons/com.anemll.ane-bonded-guard.boottest.plist").exists():
+        print(f"[boot-test] the boot-time runner is still installed: sudo zsh {ROOT / 'tools/boot_series_uninstall.sh'}")
     return 0
 
 
@@ -235,6 +278,11 @@ def main() -> int:
             p.add_argument("--type", choices=("guard", "control"), required=True)
         else:
             p.add_argument("--plan", required=True, help="e.g. guard,control,guard,control,guard,guard")
+            p.add_argument("--daemon", action="store_true",
+                           help="unattended: run at boot without login and reboot into the next test "
+                                "(then sudo zsh tools/boot_series_install.sh)")
+            p.add_argument("--require", action="append", default=[], metavar="PATH",
+                           help="a path the workload needs at boot (e.g. an external volume); missing = halt")
     sub.add_parser("next")
     sub.add_parser("report")
     sub.add_parser("uninstall")

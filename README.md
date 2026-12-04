@@ -107,6 +107,18 @@ python3 tools/boot_test.py report        # results in ~/Library/Logs/ane-bonded-
 
 Each record also stores the macOS build, SIP and RDMA state, and the retry and bonded-dispatch lines logged before the test.
 
+**Unattended** (FileVault off): the tests run at boot without anyone logging in, and the Mac reboots itself into the next test.
+
+```zsh
+python3 tools/boot_test.py install --daemon --plan guard,control,guard,control,guard,guard \
+    --cmd /path/to/workload.sh --require /Volumes/YourModels      # paths the workload reads; unreadable = halt
+sudo zsh tools/boot_series_install.sh                              # boot-time runner (LaunchDaemon), loads at the next boot
+sudo shutdown -r now                                               # the first reboot; the rest are automatic
+tail -f /Library/Logs/anemll-ane-boot-test.log                     # progress; touch the STOP file it names to stop
+```
+
+The runner reboots into the next test only if the last verdict for that boot was `PASS` or `INCONCLUSIVE`, nobody is logged in (console or ssh) and there is no STOP file, after a 60 s grace period. Any other outcome (`FAIL`, an unreadable required path, no result for that boot) halts the series and leaves the Mac as it is. The installer turns on `AutomountDisksWithoutUserLogin` so external volumes mount before login; the runner removes itself and restores that setting when the plan is done (`sudo zsh tools/boot_series_uninstall.sh` does it earlier).
+
 ## 6. Repository Layout
 
 ```text
@@ -120,6 +132,7 @@ ane-bonded-guard/
 │   └── test_guard.py            # Decision logic: pass criteria, marker, lock, recovery (no ANE needed)
 ├── tools/
 │   ├── boot_test.py             # Fresh-boot test: guard / control boots, LaunchAgent, report
+│   ├── boot_series_*.sh         # Unattended series: boot-time runner, install, uninstall (sudo)
 │   ├── build_warmup_mlmodel.py  # Generates cached synthetic dual-variant warmup_mlp.mlmodelc
 │   └── build_mode2_probe.py     # Generates cached synthetic zero-weight bond_probe.aimodel
 └── docs/
