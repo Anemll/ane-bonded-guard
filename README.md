@@ -92,7 +92,22 @@ Call `python ane_bonded_guard.py` at server startup (before loading bonded-only 
 
 Unit tests (no ANE needed): `python3 -m unittest discover -s tests`.
 
-## 5. Repository Layout
+## 5. Fresh-Boot Test
+
+`tools/boot_test.py` checks that a real `mode=2` workload started right after a reboot runs without the hang. A pass only counts if the hang would have happened on that boot, so it alternates two boot types:
+
+- `guard`: at a fixed time after boot (default 120 s), run your workload command (for example a server start that runs this guard, one request, stop). Pass: exit 0 and no kernel retry error from its start on.
+- `control`: first a cold `mode=2` probe with no warmup (expected to hang), then the same workload, whose guard must clear the stuck request. Without a reproduced hang the result is `INCONCLUSIVE`.
+
+```zsh
+python3 tools/boot_test.py install --plan guard,control,guard,control,guard,guard --cmd /path/to/workload.sh
+# reboot once per planned test; a LaunchAgent (ProcessType Interactive) runs the next test at each login and removes itself when done
+python3 tools/boot_test.py report        # results in ~/Library/Logs/ane-bonded-guard/boot_tests.jsonl
+```
+
+Each record also stores the macOS build, SIP and RDMA state, and the retry and bonded-dispatch lines logged before the test.
+
+## 6. Repository Layout
 
 ```text
 ane-bonded-guard/
@@ -104,6 +119,7 @@ ane-bonded-guard/
 ├── tests/
 │   └── test_guard.py            # Decision logic: pass criteria, marker, lock, recovery (no ANE needed)
 ├── tools/
+│   ├── boot_test.py             # Fresh-boot test: guard / control boots, LaunchAgent, report
 │   ├── build_warmup_mlmodel.py  # Generates cached synthetic dual-variant warmup_mlp.mlmodelc
 │   └── build_mode2_probe.py     # Generates cached synthetic zero-weight bond_probe.aimodel
 └── docs/
