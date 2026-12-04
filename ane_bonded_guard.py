@@ -115,8 +115,9 @@ def inspect_dual_ane_kernel_log(start_iso: str) -> dict:
         "--style",
         "compact",
         "--predicate",
-        'eventMessage CONTAINS "Using Bonded NID" OR eventMessage CONTAINS "Bonded request" '
-        'OR eventMessage CONTAINS "schedule: not able to select correct variant"',
+        # kernel only: without it, `log show` matches its own command line, which contains these strings
+        'process == "kernel" AND (eventMessage CONTAINS "Using Bonded NID" OR eventMessage CONTAINS "Bonded request" '
+        'OR eventMessage CONTAINS "schedule: not able to select correct variant")',
     ]
     out = _run_out(cmd, timeout=20.0)
     bonded_nid_lines = []
