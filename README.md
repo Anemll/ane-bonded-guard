@@ -8,9 +8,9 @@ Apple M6 has a **dual-ANE** engine. Right after reboot, macOS temporarily blocks
 
 ## 1. The Issue
 
-On Apple M6 (`h18g`, 2 ANE engines / 32 ANE cores, `ANEDevicePropertyBondedModeSupported = 1`), compiling large multi-entry Core AI models with `MPSGRAPH_ANE_BONDED_COMPILE_MODE=2` emits **only** the dual-ANE bonded HWX variant (`--fdisable-bonded-networks=false --enable-nonbonded-networks=false`). This cuts wired HWX memory nearly in half compared to `mode=0` (for example, `~17 GB` vs `~28.5 GB` across a 27B LLM).
+On Apple M6 (`h18g`, 2 ANE engines / 32 ANE cores, `ANEDevicePropertyBondedModeSupported = 1`), compiling large multi-entry Core AI models with `MPSGRAPH_ANE_BONDED_COMPILE_MODE=2` emits **only** the dual-ANE bonded variant inside the compiled ANE model. This cuts wired ANE memory nearly in half compared to `mode=0` (for example, `~17 GB` vs `~28.5 GB` across a 27B LLM), which is essential to fit large models on 16 GB / 24 GB M6 Macs.
 
-However, in `AppleH16ANEInterface` (`H1xANELoadBalancer::determineProcedureVariant` / `schedule`), whenever the load balancer decides to schedule a single-ANE variant for a request against a **bonded-only** HWX, it hits two bugs:
+The hang reproduces through **100% public Core AI (`AIModel` + `InferenceFunction.run()`)** on stock Full Security macOS (no private APIs required to reproduce). Whenever `AppleH16ANEInterface` (`H1xANELoadBalancer::determineProcedureVariant` / `schedule`) decides to schedule a single-ANE variant against a **bonded-only compiled ANE model**, it hits two bugs:
 
 1. **100 s livelock instead of using the bonded variant or failing fast:**
    ```text
